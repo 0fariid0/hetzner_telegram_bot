@@ -8,7 +8,7 @@ import re
 import urllib.error
 import urllib.request
 import time as monotonic_time
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timezone, timedelta
 from html import escape
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -41,7 +41,7 @@ TRAFFIC_ALERT_TB = (18.0, 19.0, 20.0)
 CHEAP_CHECK_HOURS = float(os.getenv("CHEAP_CHECK_HOURS", "1") or 1)
 STATE_FILE = Path(os.getenv("STATE_FILE", "/opt/hetzner-telegram-bot/.traffic_alert_state.json"))
 AVAILABILITY_STATE_FILE = Path(os.getenv("AVAILABILITY_STATE_FILE", "/opt/hetzner-telegram-bot/.cost_optimized_state.json"))
-BOT_VERSION = "16.2"
+BOT_VERSION = "16.3"
 RELEASE_VERSION_FILE = Path(os.getenv("RELEASE_VERSION_FILE", "/opt/hetzner-telegram-bot/VERSION"))
 HETZNER_PRICE_KIND = os.getenv("HETZNER_PRICE_KIND", "gross").strip().lower() or "gross"
 PRICE_CACHE_TTL_SECONDS = int(os.getenv("PRICE_CACHE_TTL_SECONDS", "600") or 600)
@@ -126,7 +126,7 @@ def server_ipv6(server) -> str | None:
 
 
 def server_location(server) -> str:
-    location = getattr(server, "location", None)
+    location = getattr(server, "location", None) or getattr(getattr(server, "datacenter", None), "location", None)
     return getattr(location, "name", None) or "نامشخص"
 
 
@@ -160,7 +160,7 @@ def _money_to_float(value) -> float:
             if amount is not None:
                 return float(amount)
         if isinstance(value, dict):
-            for key in ("gross", "net", "amount", "value"):
+            for key in (_configured_price_kind(), "gross", "net", "amount", "value"):
                 if value.get(key) is not None:
                     return float(value[key])
         return float(str(value))
@@ -286,7 +286,7 @@ def _pricing_ip_price(pricing: dict, ip, key: str) -> dict | None:
         candidate = None
         if location:
             candidate = next((x for x in prices if isinstance(x, dict) and _normalized_location(x.get("location")) == location), None)
-        if candidate is None and len(prices) == 1:
+        if candidate is None and len(prices) == 1 and (not prices[0].get("location") or location in ("", "نامشخص")):
             candidate = prices[0]
         if not isinstance(candidate, dict):
             continue
@@ -491,157 +491,278 @@ def server_month_end_estimate(monthly_cost: float, now: datetime | None = None, 
     return _resource_cost_to_month_end(created, monthly_cost, hourly_cost, now or datetime.now(timezone.utc))
 
 
-async def cost_report_text() -> str:
-    now = datetime.now(timezone.utc)
-    day_text = now.strftime("%Y/%m/%d")
-    lines = [
-        "📊 <b>گزارش هزینه Hetzner</b>",
-        "",
-        f"📅 تاریخ گزارش: <b>{day_text}</b>",
-        f"💳 نوع قیمت: <b>{'Gross (با مالیات)' if _configured_price_kind() == 'gross' else 'Net (بدون مالیات)'}</b>",
-        "📡 مرجع: <b>Hetzner Pricing API</b>",
-        "",
-    ]
-    totals = {"monthly": {}, "spent": {}, "estimate": {}}
-    resource_count = 0
-    resource_failures = []
-    pricing_failures = []
-    for project in PROJECTS:
-        client = project["client"]
+def _amounts(values):
+    return " | ".join(format_money(v, c) for c, v in sorted(values.items())) or "۰"
+
+
+def project_cost(project, now):
+    """Fetch each resource family independently. Never infer a zero price from a failed request."""
+    client = project["client"]
+    prices = _fetch_project_pricing(project) or {}
+    currency = prices.get("currency") or "EUR"
+    warnings, details = [], []
+    totals = [{}, {}, {}]
+    start, end = _month_bounds(now)
+    cache = _PRICE_CACHE.get((project["name"], project.get("token")))
+    if cache and monotonic_time.monotonic() - cache[0] >= PRICE_CACHE_TTL_SECONDS > 0:
+        warnings.append("تعرفه ذخیره‌شده قبلی")
+
+    def resources(key, label):
         try:
-            servers, primary_ips, floating_ips = await asyncio.gather(
-                asyncio.to_thread(client.servers.get_all),
-                asyncio.to_thread(client.primary_ips.get_all),
-                asyncio.to_thread(client.floating_ips.get_all),
-            )
+            return getattr(client, key).get_all()
         except Exception as exc:
-            log.exception("Cost report resource fetch failed for project %s", project["name"])
-            resource_failures.append(project["name"])
-            lines.extend([
-                f"📁 <b>{escape(project['name'])}</b>",
-                f"   ⚠️ دریافت منابع پروژه ناموفق بود: <code>{escape(str(exc)[:180])}</code>",
-                "",
-            ])
+            log.warning("Cost fetch %s failed: %s", key, type(exc).__name__)
+            warnings.append("خطای دریافت " + label)
+            return []
+
+    def add(obj, label, price):
+        created = getattr(obj, "created", None)
+        if isinstance(created, str):
+            created = datetime.fromisoformat(created.replace("Z", "+00:00"))
+        if created and created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        if created and created >= end:
+            return
+        if not price or price["monthly"] <= 0:
+            warnings.append("قیمت نامشخص " + label)
+            return
+        if not created:
+            warnings.append("تاریخ ساخت نامشخص " + label)
+        m, h, c = price["monthly"], price.get("hourly", 0), price["currency"]
+        values = (m, _resource_cost_so_far(created, m, h, now),
+                  _resource_cost_to_month_end(created, m, h, now))
+        for group, value in zip(totals, values):
+            group[c] = group.get(c, 0) + value
+        details.append(f"• {escape(label)}\n   " + " / ".join(format_money(v, c) for v in values))
+
+    servers = resources("servers", "سرورها")
+    fallback = None
+    for server in servers:
+        price = _pricing_server_price(prices, server)
+        if not price or not price["monthly"]:
+            if fallback is None:
+                fallback = resources("server_types", "تعرفه پلن")
+            alt = _fallback_server_monthly_price(server, fallback)
+            if alt:
+                price = dict(monthly=alt[0], currency=currency)
+                warnings.append("تعرفه جایگزین پلن")
+        label = f"🖥 {server.name} · {server.server_type.name} · {server_location(server)}"
+        if getattr(server, "backup_window", None):
+            percentage = _money_to_float((prices.get("server_backup") or {}).get("percentage"))
+            if percentage and price:
+                for key in ("monthly", "hourly"):
+                    price[key] = price.get(key, 0) * (1 + percentage / 100)
+                label += " + بکاپ"
+            else:
+                warnings.append("هزینه بکاپ نامشخص")
+        add(server, label, price)
+
+    # Count each IP once, from its own creation timestamp, even after reassignment.
+    for key, label in (("primary_ips", "Primary IPv4"), ("floating_ips", "Floating IP")):
+        for ip in resources(key, label):
+            if key == "primary_ips" and ip.type != "ipv4":
+                continue
+            suffix = " (آزاد)" if key == "primary_ips" and ip.assignee_id is None else ""
+            add(ip, f"{label} {ip.ip}{suffix}", _pricing_ip_price(prices, ip, key))
+    for volume in resources("volumes", "دیسک‌ها"):
+        unit = (prices.get("volume") or {}).get("price_per_gb_month") or {}
+        rate = _money_to_float(unit.get(_configured_price_kind()))
+        add(volume, f"💾 {volume.name} · {volume.size} GB",
+            dict(monthly=rate * volume.size, currency=currency))
+    for lb in resources("load_balancers", "لودبالانسرها"):
+        item = next((t for t in prices.get("load_balancer_types", [])
+                     if t["id"] == lb.load_balancer_type.id), {})
+        entry = next((p for p in item.get("prices", []) if p["location"] == lb.location.name), {})
+        def rate_for(key):
+            return _money_to_float((entry.get(key) or {}).get(_configured_price_kind()))
+        add(lb, f"⚖️ {lb.name}", dict(monthly=rate_for("price_monthly"),
+                                    hourly=rate_for("price_hourly"), currency=currency))
+    return totals, details, list(dict.fromkeys(warnings))
+
+
+async def build_cost_report(now, projects, summary=False, closing=False):
+    mode = "با مالیات" if _configured_price_kind() == "gross" else "بدون مالیات"
+    lines = [f"💰 <b>برآورد هزینه هتزنر | {now:%Y/%m}</b> · {mode}",
+             "پایان ماه با فرض ثابت ماندن منابع" if closing else f"📆 {now:%Y/%m/%d %H:%M} · {escape(BOT_TIMEZONE)}"]
+    if not summary:
+        lines.append("ترتیب مبالغ هر ردیف ⬅️ تعرفه ماهانه / تا الان / پایان ماه")
+    if closing and datetime.now(now.tzinfo) >= _month_bounds(now)[1]:
+        lines.append("⏳ گزارش معوق بر اساس منابع قابل مشاهده هنگام بازیابی")
+    grand = [{}, {}, {}]
+    partial = False
+    gate = asyncio.Semaphore(3)
+
+    async def collect(project):
+        async with gate:
+            try:
+                return await asyncio.to_thread(project_cost, project, now)
+            except Exception:
+                log.exception("Failed to calculate project cost")
+                return [{}, {}, {}], [], ["خطای محاسبه پروژه"]
+
+    results = await asyncio.gather(*(collect(p) for p in projects))
+    for project, (totals, details, warnings) in zip(projects, results):
+        lines.append("\n📁 <b>" + escape(project["name"][:150]) + "</b>")
+        if not summary:
+            lines.extend(details)
+        if warnings:
+            partial = True
+            lines.append("⚠️ " + escape("، ".join(warnings)[:300]))
+        if not details and warnings:
+            lines.append("مبلغ نامشخص")
             continue
-        resource_count += len(servers) + len(primary_ips) + len(floating_ips)
-        try:
-            server_types = await asyncio.to_thread(client.server_types.get_all)
-        except Exception:
-            server_types = []
-        pricing = await asyncio.to_thread(_fetch_project_pricing, project)
-        if pricing is None:
-            pricing_failures.append(project["name"])
-        project_totals = {"monthly": {}, "spent": {}, "estimate": {}}
-        project_lines = []
-
-        def add_total(kind, amount, currency):
-            project_totals[kind][currency] = project_totals[kind].get(currency, 0.0) + amount
-            totals[kind][currency] = totals[kind].get(currency, 0.0) + amount
-
-        for server in servers:
-            components = server_cost_components(project, server, server_types, pricing)
-            if not components["total"]:
-                continue
-            monthly, currency = components["total"]
-            hourly = float(components.get("hourly_total") or 0.0)
-            spent = server_spent_so_far(server, monthly, now, hourly)
-            estimate = server_month_end_estimate(monthly, now, hourly, getattr(server, "created", None))
-            project_lines.extend([
-                f"🖥 <b>{escape(server.name)}</b>",
-                f"   📍 Location: <code>{escape(server_location(server))}</code>",
-                f"   🧩 پلن: <code>{escape(str(getattr(getattr(server, 'server_type', None), 'name', 'نامشخص')))}</code>",
-                f"   💰 ماهانه: <b>{format_money(monthly, currency)}</b>",
-                f"   📈 تا الان: <b>{format_money(spent, currency)}</b>",
-                f"   📅 پایان ماه: <b>{format_money(estimate, currency)}</b>",
-                "",
-            ])
-            add_total("monthly", monthly, currency)
-            add_total("spent", spent, currency)
-            add_total("estimate", estimate, currency)
-
-        # Assigned Primary IPs are already included in each server's total. Only add unassigned billable IPv4s here.
-        for ip in primary_ips:
-            if str(getattr(ip, "type", "")).lower() != "ipv4" or getattr(ip, "assignee_id", None) is not None:
-                continue
-            if not pricing:
-                continue
-            ip_price = _pricing_ip_price(pricing, ip, "primary_ips")
-            if not ip_price or ip_price["monthly"] <= 0:
-                continue
-            monthly = ip_price["monthly"]
-            currency = ip_price["currency"]
-            spent = _resource_cost_so_far(getattr(ip, "created", None), monthly, ip_price.get("hourly", 0.0), now)
-            estimate = _resource_cost_to_month_end(getattr(ip, "created", None), monthly, ip_price.get("hourly", 0.0), now)
-            project_lines.extend([
-                f"🌐 <b>Primary IPv4 آزاد — {escape(str(ip.ip))}</b>",
-                f"   📍 Location: <code>{escape(primary_ip_location(ip))}</code>",
-                f"   💰 ماهانه: <b>{format_money(monthly, currency)}</b>",
-                f"   📈 تا الان: <b>{format_money(spent, currency)}</b>",
-                f"   📅 پایان ماه: <b>{format_money(estimate, currency)}</b>",
-                "",
-            ])
-            add_total("monthly", monthly, currency)
-            add_total("spent", spent, currency)
-            add_total("estimate", estimate, currency)
-
-        # Floating IPs are billed independently from servers. Add them when the project pricing API exposes a positive price.
-        if pricing:
-            for fip in floating_ips:
-                fip_price = _pricing_ip_price(pricing, fip, "floating_ips")
-                if not fip_price or fip_price["monthly"] <= 0:
-                    continue
-                monthly = fip_price["monthly"]
-                currency = fip_price["currency"]
-                spent = _resource_cost_so_far(getattr(fip, "created", None), monthly, fip_price.get("hourly", 0.0), now)
-                estimate = _resource_cost_to_month_end(getattr(fip, "created", None), monthly, fip_price.get("hourly", 0.0), now)
-                project_lines.extend([
-                    f"🌐 <b>Floating IP — {escape(str(getattr(fip, 'name', None) or fip.ip))}</b>",
-                    f"   IP: <code>{escape(str(fip.ip))}</code>",
-                    f"   💰 ماهانه: <b>{format_money(monthly, currency)}</b>",
-                    f"   📈 تا الان: <b>{format_money(spent, currency)}</b>",
-                    f"   📅 پایان ماه: <b>{format_money(estimate, currency)}</b>",
-                    "",
-                ])
-                add_total("monthly", monthly, currency)
-                add_total("spent", spent, currency)
-                add_total("estimate", estimate, currency)
-
-        if project_lines:
-            lines.append(f"📁 <b>{escape(project['name'])}</b>")
-            lines.extend(project_lines)
-            for title, key, icon in (("جمع پروژه", "monthly", "💰"), ("مصرف تا الان", "spent", "📈"), ("برآورد پایان ماه", "estimate", "📅")):
-                summary = " | ".join(format_money(v, c) for c, v in sorted(project_totals[key].items())) or "€0.00"
-                lines.append(f"   {icon} <b>{title}: {summary}</b>")
-            lines.append("")
-        elif not (servers or primary_ips or floating_ips):
-            lines.extend([
-                f"📁 <b>{escape(project['name'])}</b>",
-                "   — منبع قابل‌صورتحسابی در پروژه نیست.",
-                "",
-            ])
-        elif pricing is None:
-            lines.extend([
-                f"📁 <b>{escape(project['name'])}</b>",
-                "   ⚠️ قیمت API در دسترس نبود و داده جایگزین کافی هم پیدا نشد.",
-                "",
-            ])
-
-    if not totals["monthly"]:
-        if resource_count == 0 and not resource_failures:
-            lines.append("ℹ️ در حال حاضر منبع قابل‌صورتحسابی وجود ندارد.")
-        elif pricing_failures:
-            lines.append("❌ قیمت منابع از Hetzner دریافت نشد؛ جزئیات هر پروژه بالا نمایش داده شده است.")
-        else:
-            lines.append("❌ هزینه منابع موجود قابل محاسبه نبود؛ لاگ سرویس را بررسی کنید.")
+        if not details:
+            lines.append("بدون منابع مشمول گزارش")
+        for group, subtotal in zip(grand, totals):
+            for c, amount in subtotal.items():
+                group[c] = group.get(c, 0) + amount
+        if not summary:
+            lines.append("تعرفه ماهانه " + _amounts(totals[0]))
+        if not closing:
+            lines.append("تا الان " + _amounts(totals[1]))
+        lines.append("پایان ماه <b>" + _amounts(totals[2]) + "</b>")
+    lines.append("\n<b>جمع مبالغ قابل محاسبه</b>" if partial else "\n<b>جمع کل</b>")
+    if grand[2] or not partial:
+        if not closing:
+            lines.append("تا الان " + _amounts(grand[1]))
+        lines.append("پایان ماه <b>" + _amounts(grand[2]) + "</b>")
     else:
-        lines.extend([
-            "━━━━━━━━━━━━━━━━━━━━",
-            "💰 <b>جمع کل همه پروژه‌ها</b>",
-            f"💳 ماهانه: <b>{' | '.join(format_money(v, c) for c, v in sorted(totals['monthly'].items()))}</b>",
-            f"📈 تا الان: <b>{' | '.join(format_money(v, c) for c, v in sorted(totals['spent'].items()))}</b>",
-            f"📅 پایان ماه: <b>{' | '.join(format_money(v, c) for c, v in sorted(totals['estimate'].items()))}</b>",
-        ])
-    return "\n".join(lines)
+        lines.append("نامشخص")
+    lines.append("ℹ️ برآورد منابع فعلی است. منابع حذف‌شده، تغییرات قبلی، اسنپ‌شات، ترافیک اضافه و اعتبار حساب لحاظ نشده‌اند.")
+    return "\n".join(lines), partial
+
+
+def report_pages(text):
+    pages, part = [], []
+    for line in text.splitlines():
+        if part and len(("\n".join(part + [line])).encode("utf-16-le")) > 2 * MAX_TEXT:
+            pages.append("\n".join(part))
+            part = []
+        part.append(line)
+    return pages + ["\n".join(part)]
+
+
+async def show_report(target, text, back, edit=True):
+    pages = report_pages(text)
+    message = target.message if edit else target
+    for i, page in enumerate(pages):
+        controls = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ بازگشت", callback_data=back)]]) if i == len(pages)-1 else None
+        if edit and not i:
+            await safe_edit(target, page, controls)
+        else:
+            await render_message(message, page, controls)
+
+
+MONTHLY_FILE = STATE_FILE.with_name(".monthly_cost.json")
+MONTHLY_LOCK = asyncio.Lock()
+
+
+def read_monthly():
+    try:
+        state = json.loads(MONTHLY_FILE.read_text(encoding="utf-8"))
+        if not isinstance(state.get("enabled"), bool):
+            raise ValueError("Invalid monthly settings")
+        return state
+    except FileNotFoundError:
+        return {"enabled": True}
+
+
+def save_monthly(state):
+    MONTHLY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = MONTHLY_FILE.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        os.chmod(tmp, 0o600)
+        json.dump(state, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(MONTHLY_FILE)
+
+
+def monthly_due(now):
+    return _month_bounds(now)[1] - timedelta(minutes=5)
+
+
+def reports_panel(state):
+    enabled = state["enabled"]
+    status = "🟢 روشن" if enabled else "🔴 خاموش"
+    text = (f"📊 <b>گزارش‌ها و اعلان‌ها</b>\n\nگزارش هزینه خودکار {status}\n"
+            f"آخرین روز ماه میلادی، ساعت ۲۳:۵۵ ({escape(BOT_TIMEZONE)})\n"
+            f"آخرین ارسال موفق  {state.get('sent_at', 'هنوز ارسال نشده')}")
+    if enabled and state.get("due"):
+        text += f"\nنوبت ارسال  {state['due']}"
+    if state.get("pending"):
+        text += "\n⏳ در صف ارسال"
+    rows = [
+        [("💰 خلاصه هزینه‌ها", "cost:summary"), ("🧾 ریز هزینه‌ها", "cost:report")],
+        [("📊 ترافیک پروژه‌ها", "traffic:all")],
+        [("🔕 خاموش کردن گزارش ماهانه" if enabled else "🔔 روشن کردن گزارش ماهانه",
+          "monthly:off" if enabled else "monthly:on")],
+        [("📨 پیش‌نمایش پایان ماه", "cost:preview")],
+    ]
+    if state.get("archive"):
+        rows.append([("🗂 آخرین گزارش ارسالی", "cost:last")])
+    rows.append([("⬅️ منوی اصلی", "main")])
+    return text, keyboard(rows)
+
+
+async def monthly_job(context, now=None):
+    now = now or datetime.now(ZoneInfo(BOT_TIMEZONE))
+    async with MONTHLY_LOCK:
+        state = read_monthly()
+        if not state["enabled"]:
+            return
+        if not state.get("due"):
+            state["due"] = monthly_due(now).strftime("%Y-%m-%d %H:%M")
+            save_monthly(state)
+        original_due = state["due"]
+        due = datetime.fromisoformat(state["due"]).replace(tzinfo=now.tzinfo)
+        if now < due:
+            return
+        if not state.get("pending"):
+            # Avoid generating fictitious historical bills after extended downtime.
+            previous = _month_bounds(now)[0] - timedelta(minutes=5)
+            due = max(due, previous)
+            key = due.strftime("%Y-%m-%d %H:%M")
+        else:
+            key = None
+    if key:
+        text, partial = await build_cost_report(due, PROJECTS, summary=True, closing=True)
+    async with MONTHLY_LOCK:
+        current = read_monthly()
+        if not current["enabled"]:
+            return
+        if key:
+            if current.get("due") != original_due or current.get("pending"):
+                return
+            if partial and current.get("attempts", 0) < 2:
+                current["attempts"] = current.get("attempts", 0) + 1
+                save_monthly(current)
+                return
+            current.update(pending=report_pages(text), index=0, due=key)
+            save_monthly(current)
+        while current.get("pending"):
+            i = current["index"]
+            try:
+                await context.bot.send_message(chat_id=int(ALLOWED_USER_ID),
+                                               text=current["pending"][i], parse_mode=ParseMode.HTML)
+            except Exception as exc:
+                log.warning("Monthly delivery failed (%s), queued for retry", type(exc).__name__)
+                return
+            current["index"] += 1
+            if current["index"] == len(current["pending"]):
+                current["archive_month"] = due.strftime("%Y-%m")
+                current["archive"] = current.pop("pending")
+                current["sent_at"] = datetime.now(now.tzinfo).strftime("%Y-%m-%d %H:%M")
+                current["due"] = monthly_due(_month_bounds(due)[1]).strftime("%Y-%m-%d %H:%M")
+                current.pop("attempts", None)
+                current.pop("index", None)
+            save_monthly(current)
+
+
+def keyboard(rows):
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=data)
+                                  for label, data in row] for row in rows])
+
 
 def clip(text: str, limit: int = MAX_TEXT) -> str:
     if len(text) <= limit:
@@ -702,15 +823,12 @@ async def compact_overview_text() -> str:
 
 
 def main_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("📁 انتخاب پروژه", callback_data="projects")],
-            [InlineKeyboardButton("💸 Cost-Optimized", callback_data="cheap:show")],
-            [InlineKeyboardButton("📊 ترافیک همه پروژه‌ها", callback_data="traffic:all")],
-            [InlineKeyboardButton("💰 گزارش هزینه ماهانه", callback_data="cost:report")],
-            [InlineKeyboardButton("ℹ️ راهنما", callback_data="help")],
-        ]
-    )
+    return keyboard([
+        [("📁 پروژه‌ها و سرورها", "projects")],
+        [("📊 گزارش‌ها و اعلان‌ها", "reports"), ("💰 خلاصه هزینه", "cost:summary")],
+        [("💸 موجودی پلن‌ها", "cheap:show"), ("🤖 ساخت خودکار", "cheap:auto")],
+        [("🔄 تازه‌سازی", "main"), ("ℹ️ راهنما", "help")],
+    ])
 
 
 def projects_keyboard() -> InlineKeyboardMarkup:
@@ -753,34 +871,23 @@ def server_text(server, project_name: str, server_types=None, project_info: dict
 
 def server_keyboard(pidx: int, server) -> InlineKeyboardMarkup:
     sid = server.id
-    has_ipv4 = bool(server_ipv4(server))
-    primary_rows = [
-        [
-            InlineKeyboardButton(
-                "🔁 تعویض Primary IPv4" if has_ipv4 else "➕ افزودن Primary IPv4",
-                callback_data=f"srv:swappip:{pidx}:{sid}",
-            )
-        ]
-    ]
-    if has_ipv4:
-        primary_rows.append(
-            [InlineKeyboardButton("🗑 حذف Primary IPv4", callback_data=f"srv:askpip:{pidx}:{sid}")]
-        )
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("🟢 روشن", callback_data=f"srv:on:{pidx}:{sid}"),
-                InlineKeyboardButton("🔴 خاموش", callback_data=f"srv:off:{pidx}:{sid}"),
-            ],
-            [InlineKeyboardButton("⚙️ تغییر سایز", callback_data=f"srv:resize:{pidx}:{sid}")],
-            *primary_rows,
-            [InlineKeyboardButton("📦 Primary IPv4های پروژه", callback_data=f"pips:{pidx}")],
-            [InlineKeyboardButton("🌐 Floating IPهای سرور", callback_data=f"srv:fips:{pidx}:{sid}")],
-            [InlineKeyboardButton("🗑 حذف سرور", callback_data=f"srv:askdelete:{pidx}:{sid}")],
-            [InlineKeyboardButton("🔄 بروزرسانی", callback_data=f"srv:refresh:{pidx}:{sid}")],
-            [InlineKeyboardButton("⬅️ برگشت به پروژه", callback_data=f"project:{pidx}")],
-        ]
-    )
+    return keyboard([
+        [("🟢 روشن", f"srv:on:{pidx}:{sid}"), ("🔴 خاموش", f"srv:off:{pidx}:{sid}")],
+        [("🌐 مدیریت IP", f"srv:network:{pidx}:{sid}"), ("⚙️ تغییر پلن", f"srv:resize:{pidx}:{sid}")],
+        [("🗑 حذف سرور", f"srv:askdelete:{pidx}:{sid}")],
+        [("🔄 تازه‌سازی", f"srv:refresh:{pidx}:{sid}"), ("⬅️ پروژه", f"project:{pidx}")],
+    ])
+
+
+def network_keyboard(pidx, server):
+    sid = server.id
+    action = "🔁 تعویض IPv4" if server_ipv4(server) else "➕ افزودن IPv4"
+    rows = [[(action, f"srv:swappip:{pidx}:{sid}")],
+            [("📦 IPv4های پروژه", f"pips:{pidx}"), ("🌐 Floating IP", f"srv:fips:{pidx}:{sid}")]]
+    if server_ipv4(server):
+        rows.append([("🗑 حذف Primary IPv4", f"srv:askpip:{pidx}:{sid}")])
+    rows.append([("⬅️ سرور", f"srv:open:{pidx}:{sid}")])
+    return keyboard(rows)
 
 
 def floating_text(fip, project_name: str) -> str:
@@ -998,7 +1105,7 @@ def migrate_cost_alerts(state: dict, catalog: dict[str, list]) -> bool:
 async def cost_menu_data(refresh: bool = False) -> tuple[dict[str, list], dict, str]:
     global _COST_MENU_CACHE
     notice = ""
-    if refresh or _COST_MENU_CACHE is None:
+    if refresh or _COST_MENU_CACHE is None or monotonic_time.monotonic() - _COST_MENU_CACHE[0] > 60:
         try:
             project, plans = await fetch_cost_optimized_types()
             pricing = await asyncio.to_thread(_fetch_project_pricing, project) or {}
@@ -1547,10 +1654,10 @@ def project_dashboard_keyboard(pidx: int, servers: list) -> InlineKeyboardMarkup
                 InlineKeyboardButton("📦 Primary IPv4", callback_data=f"pips:{pidx}"),
                 InlineKeyboardButton("🌐 Floating IP", callback_data=f"fips:{pidx}"),
             ],
-            [InlineKeyboardButton("📊 ترافیک", callback_data=f"traffic:{pidx}")],
-            [InlineKeyboardButton("💰 هزینه ماهانه", callback_data="cost:report")],
-            [InlineKeyboardButton("🔄 بروزرسانی پروژه", callback_data=f"project:{pidx}")],
-            [InlineKeyboardButton("⬅️ پروژه‌ها", callback_data="projects")],
+            [InlineKeyboardButton("📊 ترافیک", callback_data=f"traffic:{pidx}"),
+             InlineKeyboardButton("💰 هزینه پروژه", callback_data=f"cost:project:{pidx}")],
+            [InlineKeyboardButton("🔄 تازه‌سازی", callback_data=f"project:{pidx}"),
+             InlineKeyboardButton("⬅️ پروژه‌ها", callback_data="projects")],
         ]
     )
     return InlineKeyboardMarkup(rows)
@@ -1625,7 +1732,7 @@ async def show_server(query, pidx: int, sid: int, notice: str | None = None) -> 
 
 
 def primary_ip_location(primary_ip) -> str:
-    location = getattr(primary_ip, "location", None)
+    location = getattr(primary_ip, "location", None) or getattr(getattr(primary_ip, "datacenter", None), "location", None)
     return getattr(location, "name", None) or "نامشخص"
 
 
@@ -2159,13 +2266,16 @@ async def show_all_traffic(query) -> None:
             marker = "🛑" if used >= 20 else "🚨" if used >= 19 else "⚠️" if used >= 18 else "✅"
             lines.append(f"{marker} {escape(server.name)}: <b>{used:.2f} TB</b>")
         lines.append("")
+    if len(report_pages("\n".join(lines))) > 1:
+        await show_report(query, "\n".join(lines), "reports")
+        return
     await safe_edit(
         query,
         "\n".join(lines),
         InlineKeyboardMarkup(
             [
                 [InlineKeyboardButton("🔄 بروزرسانی", callback_data="traffic:all")],
-                [InlineKeyboardButton("⬅️ منوی اصلی", callback_data="main")],
+                [InlineKeyboardButton("⬅️ گزارش‌ها", callback_data="reports")],
             ]
         ),
     )
@@ -2383,6 +2493,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await safe_edit(
                 query,
                 "ℹ️ <b>راهنما</b>\n\n"
+                "• /reports برای تنظیم ارسال ماهانه و /cost برای ریز هزینه‌ها\n"
                 "• ابتدا پروژه را انتخاب کنید.\n"
                 "• لیست سرورها داخل همان پیام پروژه نمایش داده می‌شود.\n"
                 "• تمام منوها با ویرایش همان پیام باز می‌شوند و دکمه برگشت دارند.\n"
@@ -2449,9 +2560,47 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await query.answer(f"{name.upper()} · {location.upper()} {'فعال شد' if action == '1' else 'غیرفعال شد'}.")
             await show_cost_optimized(query, location)
             return
-        if data == "cost:report":
+        if data in {"reports", "monthly:on", "monthly:off"}:
+            async with MONTHLY_LOCK:
+                state = read_monthly()
+                if data != "reports" and state["enabled"] != (data == "monthly:on"):
+                    state["enabled"] = data == "monthly:on"
+                    for field in ("pending", "index", "attempts", "due"):
+                        state.pop(field, None)
+                    if state["enabled"]:
+                        now = datetime.now(ZoneInfo(BOT_TIMEZONE))
+                        due = monthly_due(now)
+                        if state.get("archive_month") == now.strftime("%Y-%m"):
+                            due = monthly_due(_month_bounds(now)[1])
+                        state["due"] = due.strftime("%Y-%m-%d %H:%M")
+                    save_monthly(state)
             await query.answer()
-            await safe_edit(query, await cost_report_text(), InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ منوی اصلی", callback_data="main")]]))
+            await safe_edit(query, *reports_panel(state))
+            return
+        if data == "cost:last":
+            archive = read_monthly().get("archive")
+            if not archive:
+                await query.answer("گزارشی ذخیره نشده است.", show_alert=True)
+                return
+            await query.answer()
+            await show_report(query, "\n".join(archive), "reports")
+            return
+        specific = re.fullmatch(r"cost:project:([0-9]+)", data)
+        if specific or data in {"cost:report", "cost:summary", "cost:preview"}:
+            selected, back = PROJECTS, "reports"
+            if specific:
+                idx = int(specific[1])
+                project = get_project(idx)
+                if not project:
+                    await query.answer("پروژه پیدا نشد.", show_alert=True)
+                    return
+                selected, back = [project], f"project:{idx}"
+            await query.answer("در حال دریافت هزینه‌ها…")
+            report, _ = await build_cost_report(datetime.now(ZoneInfo(BOT_TIMEZONE)), selected,
+                                                data in {"cost:summary", "cost:preview"}, data == "cost:preview")
+            if data == "cost:preview":
+                report = "🧪 پیش‌نمایش\n" + report
+            await show_report(query, report, back)
             return
         if data.startswith("project:"):
             await query.answer()
@@ -2630,6 +2779,11 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             if action in {"open", "refresh"}:
                 await query.answer("بروزرسانی شد" if action == "refresh" else None)
                 await show_server(query, pidx, sid)
+            elif action == "network":
+                await query.answer()
+                await safe_edit(query, f"🌐 <b>مدیریت IP — {escape(server.name)}</b>\n"
+                                f"IPv4 · <code>{escape(server_ipv4(server) or 'ندارد')}</code>",
+                                network_keyboard(pidx, server))
             elif action == "on":
                 if server.status == "running":
                     await query.answer("سرور از قبل روشن است.", show_alert=True)
@@ -3496,6 +3650,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not authorized(update):
         await deny(update)
         return
+    await clear_text_flow(context)
     await render_message(update.effective_message, await compact_overview_text(), main_keyboard())
 
 
@@ -3506,6 +3661,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await render_message(
         update.effective_message,
         "ℹ️ <b>راهنما</b>\n\n"
+        "برای هزینه‌ها /cost و برای تنظیم ارسال ماهانه /reports را بزنید.\n"
         "از /start وارد پنل شوید. تمام صفحات بعدی در همان پیام باز می‌شوند.\n"
         "برای هر پروژه، سرورها در متن و دکمه انتخاب هر سرور زیر همان پیام هستند.",
         InlineKeyboardMarkup([[InlineKeyboardButton("📁 انتخاب پروژه", callback_data="projects")]]),
@@ -3547,11 +3703,16 @@ async def cmd_cost(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not authorized(update):
         await deny(update)
         return
-    await render_message(
-        update.effective_message,
-        await cost_report_text(),
-        InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ منوی اصلی", callback_data="main")]]),
-    )
+    report, _ = await build_cost_report(datetime.now(ZoneInfo(BOT_TIMEZONE)), PROJECTS)
+    await show_report(update.effective_message, report, "reports", edit=False)
+
+
+async def cmd_reports(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not authorized(update):
+        await deny(update)
+        return
+    await clear_text_flow(context)
+    await render_message(update.effective_message, *reports_panel(read_monthly()))
 
 
 async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3587,8 +3748,10 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 parse_mode=ParseMode.HTML,
                 reply_markup=floating_list_keyboard(pidx, fips),
             )
+            return
         except Exception:
             pass
+    await render_message(update.effective_message, "✅ عملیات جاری لغو شد.", main_keyboard())
 
 
 def read_alert_state() -> dict:
@@ -3668,7 +3831,8 @@ async def traffic_alert_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             "بررسی شبانه انجام شد. سرورهای زیر به محدوده هشدار رسیده‌اند:\n\n"
             + "\n\n──────────\n\n".join(warnings)
         )
-        await context.bot.send_message(chat_id=int(ALLOWED_USER_ID), text=clip(text), parse_mode=ParseMode.HTML)
+        for page in report_pages(text):
+            await context.bot.send_message(chat_id=int(ALLOWED_USER_ID), text=page, parse_mode=ParseMode.HTML)
         state["last_alert_date"] = today
         write_alert_state(state)
 
@@ -3991,6 +4155,7 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("servers", cmd_servers))
     app.add_handler(CommandHandler("traffic", cmd_traffic))
+    app.add_handler(CommandHandler("reports", cmd_reports))
     app.add_handler(CommandHandler("cost", cmd_cost))
     app.add_handler(CommandHandler("floating", cmd_floating))
     app.add_handler(CommandHandler("help", cmd_help))
@@ -3999,6 +4164,8 @@ if __name__ == "__main__":
     app.add_handler(CallbackQueryHandler(callbacks))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
+    app.job_queue.run_repeating(monthly_job, interval=60, first=5, name="monthly-project-cost",
+                                job_kwargs={"max_instances": 1, "coalesce": True})
     app.job_queue.run_daily(traffic_alert_job, time=parse_job_time(), name="nightly-traffic-alert")
     app.job_queue.run_repeating(
         cost_optimized_availability_job,
